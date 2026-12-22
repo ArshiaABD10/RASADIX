@@ -1,0 +1,23 @@
+{"schema_version":1,"diagram_type":"architecture",
+"meta":{"title":"RASADIX: from signals to an evidence-backed report","locale":"en","output":".archify/architecture-rasadix/rasadix.html","quality_profile":"showcase"},
+"layout":{"mode":"auto"},
+"components":[
+{"id":"sources","type":"external","label":"Monitored stack","sublabel":"Traefik, Postgres, Dokploy"},
+{"id":"adapter","type":"backend","label":"Local adapters","sublabel":"Summarize and redact","detail":"Runs beside the source. Raw logs, paths, cookies and user data never leave it. It can send, not receive commands."},
+{"id":"ingest","type":"security","label":"Event ingest","sublabel":"Scope, schema, dedup","detail":"Rejects events outside the source's scope, unknown fields and conflicting duplicates."},
+{"id":"db","type":"database","label":"Product database","sublabel":"PostgreSQL"},
+{"id":"rules","type":"backend","label":"Rule engine","sublabel":"R1-R5, pure functions","detail":"Runs every minute on complete windows. Missing samples give unknown, never healthy."},
+{"id":"reports","type":"backend","label":"Report builder","sublabel":"Fixed template"},
+{"id":"model","type":"external","label":"Model provider","sublabel":"Optional, off by default","detail":"Receives rule codes and approved numbers only. It ranks checks from an approved list."},
+{"id":"web","type":"frontend","label":"Operator pages","sublabel":"Evidence and next check"}],
+"connections":[
+{"id":"read","from":"sources","to":"adapter","label":"Read signals","variant":"emphasis"},
+{"id":"send","from":"adapter","to":"ingest","label":"Sanitized events","variant":"emphasis"},
+{"id":"store","from":"ingest","to":"db","label":"Store once","variant":"emphasis"},
+{"id":"scan","from":"db","to":"rules","label":"Complete windows","variant":"emphasis"},
+{"id":"find","from":"rules","to":"reports","label":"Findings + evidence","variant":"emphasis"},
+{"id":"rank","from":"reports","to":"model","label":"Rank checks","variant":"dashed","detail":"One call per report revision. On timeout, error or invalid output the fixed report stands."},
+{"id":"show","from":"reports","to":"web","label":"Report","variant":"emphasis"}],
+"cards":[
+{"dot":"emerald","title":"Read-only","items":["No path sends a command back to the monitored stack.","The operator decides and closes the incident."]},
+{"dot":"amber","title":"When something is missing","items":["Missing samples are shown as unknown.","A failed model call leaves the fixed report in place."]}]}

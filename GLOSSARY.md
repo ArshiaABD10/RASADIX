@@ -1,0 +1,60 @@
+# RASADIX
+
+The language of evidence-first incident investigation.
+
+## Signals
+
+**Source**:
+An authenticated sender allowed to report certain event kinds for certain services and environments.
+_Avoid_: Agent, client, integration
+
+**Event**:
+One sanitized fact from a **Source**: a proxy or database summary for one minute, a disk sample, an exit, or a deploy.
+_Avoid_: Log, message, metric
+
+**Window**:
+The complete minutes a **Rule** evaluates, including the start and excluding the end.
+_Avoid_: Period, timeframe
+
+**Baseline**:
+The ten complete minutes before a deploy, used for comparison.
+
+## Detection
+
+**Rule**:
+A deterministic check, R1 to R5, over the **Events** in a **Window**.
+_Avoid_: Detector, alert, heuristic
+
+**Finding**:
+The result of one **Rule** for one resource, with its observed values and thresholds.
+_Avoid_: Diagnosis, root cause
+
+**Evidence**:
+A stored snapshot of an **Event** that supports a **Finding**.
+_Avoid_: Proof, context
+
+**Verdict**:
+How far a **Finding** can be trusted: strong, context, unknown or clear.
+_Avoid_: Confidence, score
+
+**Check**:
+The next investigation step offered to the **Operator**, chosen from an approved list.
+_Avoid_: Fix, action, remediation
+
+## Response
+
+**Incident**:
+One active problem for one service in one environment. It may hold several independent **Findings**.
+_Avoid_: Alert, ticket, outage
+
+**Report**:
+The readable account of an **Incident**, built from a fixed template.
+_Avoid_: Analysis, summary
+
+**Explanation**:
+The model's optional, validated ordering of **Checks** in a **Report**.
+_Avoid_: AI diagnosis, answer
+
+**Operator**:
+A person who can acknowledge, close and give feedback on an **Incident**. A viewer can only read.
+_Avoid_: User, admin
