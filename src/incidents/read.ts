@@ -8,6 +8,7 @@ import {
 import { RequestError } from '../errors.js';
 import type { Kind } from '../events/event.js';
 import { readEvents } from '../events/history.js';
+import { Rejections } from '../events/rejections.js';
 import { type Item, startOfDay } from '../explanation/contract.js';
 import type { ModelState } from '../explanation/model.js';
 import type { Prisma, PrismaClient } from '../generated/prisma/client.js';
@@ -20,8 +21,9 @@ const PAGE = 25;
 const STATES = ['open', 'acknowledged', 'closed'];
 /** These arrive every minute. Exits and deploys come only when they happen. */
 const REGULAR: string[] = ['proxy', 'db', 'disk'] satisfies Kind[];
-const STALE_AFTER = 5 * MINUTE;
+const STALE_AFTER = 3 * MINUTE;
 const HISTORY = 200;
+const WAITING = { state: { in: ['queued', 'running'] } };
 
 interface Snapshot {
   source: string;
@@ -145,6 +147,8 @@ export class IncidentReader {
     private readonly db: PrismaClient,
     private readonly clock: () => Date,
     private readonly modelState: ModelState,
+    private readonly notifies = false,
+    private readonly rejections = new Rejections(clock),
   ) {
     this.incidents = new Incidents(db, clock);
   }
@@ -221,35 +225,40 @@ export class IncidentReader {
    * and still report for one, so the events of each service count too.
    */
   private async silentServices(rows: { env: string; service: string }[]) {
-    const since = new Date(this.clock().getTime() - STALE_AFTER);
     const sources = await this.sources();
-    const arriving = await this.db.event.groupBy({
-      by: ['env', 'service', 'kind'],
+    const seen = await this.arriving(rows.map(({ service }) => service));
+    const silent = sources.flatMap(({ scope: { env, services, kinds } }) =>
+      services
+        .filter((service) =>
+          kinds.some(
+            (kind) =>
+              REGULAR.includes(kind) && !seen.has(`${env}/${service}/${kind}`),
+          ),
+        )
+        .map((service) => `${env}/${service}`),
+    );
+    return new Set(silent);
+  }
+
+  /** The samples that still arrive, for each service, and for each source of it. */
+  private async arriving(services: string[]) {
+    const since = new Date(this.clock().getTime() - STALE_AFTER);
+    const rows = await this.db.event.groupBy({
+      by: ['sourceId', 'env', 'service', 'kind'],
       where: {
-        service: { in: rows.map(({ service }) => service) },
+        service: { in: services },
+        kind: { in: REGULAR },
         // Intake refuses events older than 30 minutes.
         at: { gte: new Date(since.getTime() - 30 * MINUTE) },
         receivedAt: { gte: since },
       },
     });
-    const seen = new Set(
-      arriving.map(({ env, service, kind }) => `${env}/${service}/${kind}`),
+    return new Set(
+      rows.flatMap(({ sourceId, env, service, kind }) => {
+        const key = `${env}/${service}/${kind}`;
+        return [key, `${sourceId}/${key}`];
+      }),
     );
-    const silent = sources.flatMap(
-      ({ status, scope: { env, services, kinds } }) =>
-        services
-          .filter(
-            (service) =>
-              status === 'stale' ||
-              kinds.some(
-                (kind) =>
-                  REGULAR.includes(kind) &&
-                  !seen.has(`${env}/${service}/${kind}`),
-              ),
-          )
-          .map((service) => `${env}/${service}`),
-    );
-    return new Set(silent);
   }
 
   /** Reads again when a scan changed the result in between, so the parts agree. */
@@ -268,10 +277,13 @@ export class IncidentReader {
   private async readDetail(id: string) {
     const incident = await this.db.incident.findUnique({
       where: { id },
-      include: { audits: { orderBy: { id: 'desc' }, take: HISTORY + 1 } },
     });
     if (!incident) throw new RequestError(404, 'not_found');
-    const { audits, ...fields } = incident;
+    const audits = await this.db.audit.findMany({
+      where: { incidentId: id },
+      orderBy: { id: 'desc' },
+      take: HISTORY + 1,
+    });
     const { env, service } = incident;
     const findings = await latestFindings(this.db, id);
     const scan = await this.db.scan.findUnique({
@@ -294,7 +306,7 @@ export class IncidentReader {
     });
     const explanation = await this.explanation(id, incident.revision);
     return {
-      ...fields,
+      ...incident,
       ...summary((await this.totals([id])).get(id)),
       lastRelease: deploy && {
         release: String(Object(deploy.payload).release),
@@ -352,11 +364,52 @@ export class IncidentReader {
     };
   }
 
+  /** Everything about the system itself, for the sources page and for scripts. */
+  async status() {
+    return {
+      at: this.clock(),
+      sources: await this.sources(),
+      scans: await this.scans(),
+      rejected: {
+        since: this.rejections.since,
+        items: this.rejections.list(),
+      },
+      notifications: await this.notifications(),
+      model: await this.model(),
+    };
+  }
+
+  private async notifications() {
+    const [waiting, failed, problems] = await Promise.all([
+      this.db.notification.aggregate({
+        where: WAITING,
+        _count: true,
+        _min: { createdAt: true },
+      }),
+      this.db.notification.count({ where: { state: 'failed' } }),
+      this.db.notification.findMany({
+        where: { error: { not: null }, state: { in: ['queued', 'failed'] } },
+        orderBy: { id: 'desc' },
+        take: 10,
+        select: { incidentId: true, state: true, attempts: true, error: true },
+      }),
+    ]);
+    return {
+      on: this.notifies,
+      waiting: waiting._count,
+      oldest: waiting._min.createdAt,
+      failed,
+      problems,
+    };
+  }
+
   /** Whether the model is on, what waits for it and how much of the day is left. */
-  async model() {
+  private async model() {
     const [waiting, usedToday, last] = await Promise.all([
-      this.db.explanation.count({
-        where: { state: { in: ['queued', 'running'] } },
+      this.db.explanation.aggregate({
+        where: WAITING,
+        _count: true,
+        _min: { createdAt: true },
       }),
       this.db.explanation.count({
         where: { reservedAt: { gte: startOfDay(this.clock()) } },
@@ -367,7 +420,13 @@ export class IncidentReader {
         select: { state: true, reason: true, finishedAt: true },
       }),
     ]);
-    return { ...this.modelState, waiting, usedToday, last };
+    return {
+      ...this.modelState,
+      waiting: waiting._count,
+      oldest: waiting._min.createdAt,
+      usedToday,
+      last,
+    };
   }
 
   async evidence(incidentId: string, eid: string) {
@@ -385,26 +444,41 @@ export class IncidentReader {
   }
 
   async sources() {
-    const now = this.clock().getTime();
     const rows = await this.db.source.findMany({
       omit: { tokenHash: true },
       orderBy: { id: 'asc' },
     });
+    const seen = await this.arriving(
+      rows.flatMap(
+        ({ scopes }) => (scopes as unknown as Partial<Scope>).services ?? [],
+      ),
+    );
     return rows.map(({ id, scopes, lastSeenAt, disabledAt }) => {
       const {
         env = '',
         services = [],
         kinds = [],
       } = scopes as unknown as Partial<Scope>;
-      const age = now - (lastSeenAt?.getTime() ?? 0);
+      const missing = disabledAt
+        ? []
+        : services.flatMap((service) =>
+            kinds
+              .filter(
+                (kind) =>
+                  REGULAR.includes(kind) &&
+                  !seen.has(`${id}/${env}/${service}/${kind}`),
+              )
+              .map((kind) => ({ service, kind })),
+          );
       const status = disabledAt
         ? 'disabled'
         : !kinds.some((kind) => REGULAR.includes(kind))
           ? 'irregular'
-          : age > STALE_AFTER
+          : missing.length
             ? 'stale'
             : 'fresh';
-      return { id, scope: { env, services, kinds }, lastSeenAt, status };
+      const scope = { env, services, kinds };
+      return { id, scope, lastSeenAt, status, missing };
     });
   }
 
@@ -471,6 +545,4 @@ export class IncidentReader {
 
 export type IncidentList = Awaited<ReturnType<IncidentReader['list']>>;
 export type IncidentDetail = Awaited<ReturnType<IncidentReader['detail']>>;
-export type SourceStatus = Awaited<ReturnType<IncidentReader['sources']>>;
-export type ModelStatus = Awaited<ReturnType<IncidentReader['model']>>;
-export type ScanStatus = Awaited<ReturnType<IncidentReader['scans']>>;
+export type Status = Awaited<ReturnType<IncidentReader['status']>>;
