@@ -28,5 +28,6 @@ evidence behind it, what is still unknown, and the next check to make.
 - [CLAUDE.md](CLAUDE.md): rules every coding agent follows
 - [GLOSSARY.md](GLOSSARY.md): the words we use, and the ones we avoid
 
-The specification kit lives in `AI-SRE/` on the maintainer's machine and is deliberately
-not in git. Ask the maintainer for a copy before starting a phase.
+Event schemas are in `contracts/` and synthetic replay cases are in `fixtures/`. The design
+docs and phase prompts stay in `temp/` on the maintainer's machine, outside git. Ask for a
+copy before starting a phase.

@@ -1,5 +1,5 @@
-# Specification kit: local only (docs, LaTeX, PDFs, prompts, contracts, fixtures)
-/AI-SRE/
+# Specification kit: local only (design docs, LaTeX, PDFs, prompts, trackers)
+/temp/
 
 # Third-party skills: restored from skills-lock.json, see docs/skills.md
 /.claude/skills/
