@@ -13,15 +13,21 @@ import { type Item, startOfDay } from '../explanation/contract.js';
 import type { ModelState } from '../explanation/model.js';
 import type { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import { describe, describeCheck, describeUnknown } from '../reports/report.js';
-import { discovers, NAME, type Scope, sourcesOf } from '../sources/sources.js';
+import {
+  discovers,
+  NAME,
+  type Scope,
+  STALE_AFTER,
+  sourcesOf,
+} from '../sources/sources.js';
 import { checkId, Incidents } from './incidents.js';
+import { overview } from './overview.js';
 
 const MINUTE = 60_000;
 const PAGE = 25;
 const STATES = ['open', 'acknowledged', 'closed'];
 /** These arrive every minute. Exits and deploys come only when they happen. */
 const REGULAR: string[] = ['proxy', 'db', 'disk', 'state'] satisfies Kind[];
-const STALE_AFTER = 3 * MINUTE;
 const HISTORY = 200;
 const WAITING = { state: { in: ['queued', 'running'] } };
 
@@ -189,6 +195,11 @@ export class IncidentReader {
             )
           : null,
     };
+  }
+
+  /** What every service looks like now. */
+  overview() {
+    return overview(this.db, this.clock());
   }
 
   /** The services the list can filter by. */
@@ -385,6 +396,15 @@ export class IncidentReader {
     return {
       at: this.clock(),
       sources: await this.sources(),
+      silences: await this.db.silence.findMany({
+        // The one that still lasts comes first, however old it is.
+        orderBy: [
+          { endedAt: { sort: 'desc', nulls: 'first' } },
+          { id: 'desc' },
+        ],
+        take: 10,
+        select: { sourceId: true, startedAt: true, endedAt: true },
+      }),
       scans: await this.scans(),
       rejected: {
         since: this.rejections.since,
@@ -526,6 +546,7 @@ export class IncidentReader {
     const mounts = events.flatMap((event) =>
       event.kind === 'disk' ? [event.data.mount] : [],
     );
+    const watched = events.some(({ kind }) => kind === 'state');
     const reported = (rule: Rule) =>
       findings.filter((it) => it.rule === rule).map((it) => it.resource);
     const questions: Record<Rule, string[]> = {
@@ -534,6 +555,10 @@ export class IncidentReader {
       R3: reported('R3'),
       R4: [...new Set([...mounts, ...reported('R4')])].sort(),
       R5: [scope.service],
+      // Asked only of what a collector watches, or of what was already found.
+      R6: watched ? [scope.service] : reported('R6'),
+      R7: watched ? [scope.service] : reported('R7'),
+      R8: reported('R8'),
     };
     return (Object.keys(questions) as Rule[]).flatMap((rule) =>
       questions[rule].flatMap((resource) => {

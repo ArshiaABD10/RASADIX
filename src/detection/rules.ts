@@ -2,7 +2,7 @@ import type { Event, Kind } from '../events/event.js';
 
 /** Raise the version with every change here: stored findings refer to it. */
 export const THRESHOLDS = {
-  version: 1,
+  version: 2,
   usedPct: 90,
   rejected: 1,
   requests: 100,
@@ -14,6 +14,10 @@ export const THRESHOLDS = {
   releaseIncreasePoints: 3,
   releaseIncreaseFactor: 2,
   criticalErrorPct: 20,
+  downMinutes: 3,
+  notReadyMinutes: 5,
+  crashLoopMinutes: 3,
+  oomExits: 1,
 };
 export type Thresholds = typeof THRESHOLDS;
 
@@ -35,6 +39,7 @@ export interface Gap {
     | 'missing_samples'
     | 'no_heartbeat'
     | 'intent_unknown'
+    | 'desired_unknown'
     | 'no_recent_deploy'
     | 'deploy_too_recent'
     | 'overlapping_deploys'
@@ -321,6 +326,99 @@ function compareRelease(input: View): { signals: Signal[]; gaps: Gap[] } {
   return { signals: [signal], gaps: [] };
 }
 
+/**
+ * The last states of a service, one a minute. A sample can be there and still not
+ * know. The longest look back is one minute more than the current five.
+ */
+export function stateSamples({ end, since, history }: View, count: number) {
+  const { samples, gaps } = perMinute(
+    'state',
+    ofKind(history, 'state').filter((event) => time(event) >= since),
+    end - count * MINUTE,
+    end,
+  );
+  if (samples.some(({ data }) => data.desired === null)) {
+    gaps.push({ reason: 'desired_unknown', kind: 'state' });
+  }
+  return { samples, gaps };
+}
+
+/** R6: a service that should run, and nothing of it does. */
+export function serviceDown(input: View): Signal[] {
+  const { downMinutes } = input.limits;
+  const { samples, gaps } = stateSamples(input, downMinutes);
+  const last = samples.at(-1);
+  if (
+    !last ||
+    gaps.length ||
+    !samples.every(({ data }) => Number(data.desired) > 0 && data.running === 0)
+  ) {
+    return [];
+  }
+  return [
+    {
+      resource: last.service,
+      facts: {
+        observed: {
+          desired: Number(last.data.desired),
+          minutes: samples.length,
+        },
+        limits: { downMinutes },
+      },
+      evidence: samples,
+    },
+  ];
+}
+
+/**
+ * A sample is a moment, so five minutes lie between six of them. With five, a
+ * start that took little more than four minutes would raise an alarm.
+ */
+const notReadySamples = (input: View) =>
+  stateSamples(input, input.limits.notReadyMinutes + 1);
+
+/** R7: some of a service runs, but for too long not all of it is ready. */
+export function serviceNotReady(input: View): Signal[] {
+  const slow = notReadySamples(input);
+  const loop = stateSamples(input, input.limits.crashLoopMinutes);
+  const looping =
+    !loop.gaps.length &&
+    loop.samples.every(({ data }) => data.reason === 'crash_loop');
+  const waiting =
+    !slow.gaps.length &&
+    slow.samples.every(({ data }) => data.ready < Number(data.desired));
+  const samples = looping ? loop.samples : waiting ? slow.samples : [];
+  const last = samples.at(-1);
+  if (!last) return [];
+  return [
+    {
+      resource: last.service,
+      facts: {
+        observed: {
+          desired: Number(last.data.desired),
+          ready: samples.map(({ data }) => data.ready),
+          reason: last.data.reason,
+        },
+        limits: { samples: samples.length },
+      },
+      evidence: samples,
+    },
+  ];
+}
+
+/** R8: the platform itself says that memory ran out. An exit code does not. */
+export function outOfMemory(input: View): Signal[] {
+  const { oomExits } = input.limits;
+  const killed = ofKind(input.current, 'exit').filter(({ data }) => data.oom);
+  return groups(killed, ({ data }) => data.workload)
+    .filter(([, exits]) => exits.length >= oomExits)
+    .map(([resource, exits]) => ({
+      resource,
+      facts: { observed: { exits: exits.length }, limits: { oomExits } },
+      evidence: exits,
+    }));
+}
+
 /** For each rule, what is absent before "no signal" may be read as "clear". */
 export const GAPS = {
   R1: (input: View) => currentSamples(input, 'db').gaps,
@@ -345,6 +443,9 @@ export const GAPS = {
   },
   R4: (input: View, mount: string) => mountSamples(input, mount).gaps,
   R5: (input: View) => compareRelease(input).gaps,
+  R6: (input: View) => stateSamples(input, input.limits.downMinutes).gaps,
+  R7: (input: View) => notReadySamples(input).gaps,
+  R8: (): Gap[] => [{ reason: 'no_heartbeat', kind: 'exit' }],
 };
 
 const groups = <T>(items: T[], key: (item: T) => string): [string, T[]][] => [

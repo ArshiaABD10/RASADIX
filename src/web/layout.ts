@@ -1,11 +1,7 @@
+import { localTime } from '../reports/report.js';
 import { type Html, html } from './html.js';
 import type { User } from './sessions.js';
 
-const TIME = new Intl.DateTimeFormat('fa-IR', {
-  dateStyle: 'short',
-  timeStyle: 'medium',
-  timeZone: 'Asia/Tehran',
-});
 const NUMBER = new Intl.NumberFormat('fa-IR', { maximumFractionDigits: 2 });
 
 export const number = (value: number) => NUMBER.format(value);
@@ -13,7 +9,7 @@ export const number = (value: number) => NUMBER.format(value);
 /** Tehran time to read. The UTC time stays in the markup. */
 export const time = (value: Date | string) => {
   const utc = new Date(value).toISOString();
-  return html`<time datetime="${utc}" title="${utc}">${TIME.format(new Date(value))}</time>`;
+  return html`<time datetime="${utc}" title="${utc}">${localTime(value)}</time>`;
 };
 
 export interface Viewer {
@@ -39,7 +35,7 @@ export function layout(title: string, body: Html, viewer?: Viewer): string {
 <a class="brand" href="/">رصدیکس</a>
 ${
   viewer &&
-  html`<nav aria-label="اصلی"><a href="/">رخدادها</a><a href="/sources">منابع</a></nav>
+  html`<nav aria-label="اصلی"><a href="/status">سرویس‌ها</a><a href="/">رخدادها</a><a href="/sources">منابع</a></nav>
 <form class="who" method="post" action="/logout">${csrfField(viewer.csrf)}
 <span><bdi>${viewer.user.login}</bdi> (${viewer.user.role === 'operator' ? 'اپراتور' : 'مشاهده‌گر'})</span>
 <button class="plain">خروج</button></form>`
@@ -79,6 +75,8 @@ h3 { font-size: 1.05rem; margin: 0 0 .5rem; }
   padding: 1rem 1.25rem; margin-bottom: 1rem; }
 .scroll { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
 table { width: 100%; border-collapse: collapse; }
+.card + .scroll { margin-top: .75rem; }
+.why { min-width: 14rem; }
 .steps { list-style: persian; }
 ul.card, .card ol { padding-inline-start: 2.25rem; }
 .card table { margin: .75rem 0; }
@@ -88,8 +86,8 @@ th { font-weight: 600; } thead th { color: var(--muted); font-size: .9rem; white
 time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); }
 .tag { font-weight: 700; white-space: nowrap; }
-.critical, .stale, .failed { color: var(--critical); } .warning { color: var(--warning); }
-.fresh { color: var(--ok); } .disabled, .irregular { color: var(--muted); }
+.critical, .stale, .failed, .broken { color: var(--critical); } .warning, .unknown { color: var(--warning); }
+.fresh, .healthy { color: var(--ok); } .disabled, .irregular, .off { color: var(--muted); }
 .facts { display: flex; flex-wrap: wrap; gap: .25rem 2rem; margin: 0; }
 .facts div { display: flex; gap: .5rem; } .facts dt { color: var(--muted); } .facts dd { margin: 0; }
 form.stack { display: grid; align-content: start; gap: .75rem; max-width: 32rem; }

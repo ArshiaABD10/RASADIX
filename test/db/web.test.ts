@@ -119,6 +119,7 @@ before(async () => {
       detection: false,
       model: { mode: 'off', apiKey: '', perDay: 20 },
       notifyUrl: '',
+      telegram: null,
       keep: { events: 7, incidents: 30, audits: 90 },
     },
     () => now,
@@ -852,7 +853,7 @@ test('empty lists and corrected incidents say what they are', async () => {
 });
 
 test('pages do not reload by themselves', async () => {
-  for (const path of ['/', '/sources']) {
+  for (const path of ['/', '/status', '/sources']) {
     assert.doesNotMatch((await viewer.get(path)).text, /http-equiv="refresh"/);
   }
 });
@@ -888,6 +889,7 @@ async function withModel(
       detection,
       model,
       notifyUrl: '',
+      telegram: null,
       keep: { events: 7, incidents: 30, audits: 90 },
     },
     () => now,
@@ -1156,7 +1158,143 @@ test('AT33 the sources page shows waiting work and failed notifications', async 
   assert.ok(text.includes('http_500'));
 });
 
+test('AT60 the sources page shows when a collector was silent', async () => {
+  const silence = (from: string, to: string | null, error?: string) =>
+    db.silence.create({
+      data: {
+        sourceId: 'test',
+        startedAt: at(from),
+        endedAt: to && at(to),
+        notification: {
+          create: {
+            payload: {},
+            state: error ? 'failed' : 'sent',
+            error: error ?? null,
+            createdAt: now,
+            dueAt: now,
+          },
+        },
+      },
+    });
+  const empty = await viewer.get('/sources');
+  assert.doesNotMatch(empty.text, /data-silence/);
+  await silence('08:00:00', '08:20:00');
+  await silence('10:20:00', null, 'http_500');
+  const { silences } = (await viewer.json('/v1/status')).body;
+  assert.deepEqual(silences, [
+    {
+      sourceId: 'test',
+      startedAt: '2026-12-01T10:20:00.000Z',
+      endedAt: null,
+    },
+    {
+      sourceId: 'test',
+      startedAt: '2026-12-01T08:00:00.000Z',
+      endedAt: '2026-12-01T08:20:00.000Z',
+    },
+  ]);
+  const { text } = await viewer.get('/sources');
+  assert.match(text, /data-silence="open"[\s\S]*data-silence="over"/);
+  // Its failed message has no incident to link to.
+  assert.match(text, /data-notification="failed"/);
+  assert.doesNotMatch(text, /incidents\/null/);
+});
+
 test('AT33 the status needs a session', async () => {
   const response = await fetch(`${url}/v1/status`);
   assert.equal(response.status, 401);
+});
+
+/** One state sample a minute from 10:40, as a collector sends them. */
+const watch = (
+  service: string,
+  [desired, running, ready]: [number | null, number, number],
+  count = 5,
+) =>
+  storeEvents(
+    db,
+    Array.from({ length: count }, (_, index) => ({
+      ...{ v: 1, id: `${service}-${index}`, kind: 'state', service },
+      ...{ env: 'stage', at: `2026-12-01T10:${40 + index}:00Z` },
+      data: { desired, running, ready, reason: 'none', app: 'other' },
+    })) as Event[],
+    { source: 'collector' },
+  );
+const collector = (lastSeenAt: Date | null) =>
+  db.source.create({
+    data: {
+      id: 'collector',
+      tokenHash: 'collector',
+      scopes: { env: 'stage', services: ['*'], kinds: ['state'] },
+      lastSeenAt,
+    },
+  });
+const rows = (text: string) =>
+  [...text.matchAll(/data-service="([^"]+)" data-state="([^"]+)"/g)].map(
+    ([, service, state]) => `${service} ${state}`,
+  );
+
+test('AT55 the status page says what is broken, unknown, off and healthy', async () => {
+  await collector(at('10:45:20'));
+  await watch('api', [2, 0, 0]);
+  await watch('job', [null, 0, 0]);
+  await watch('old', [0, 0, 0]);
+  await watch('web', [2, 2, 2]);
+  await new Scanner(db, () => now).scan();
+  const { id } = await db.incident.findFirstOrThrow();
+  const { status, text } = await viewer.get('/status');
+  assert.equal(status, 200);
+  assert.deepEqual(rows(text), [
+    'api broken',
+    'job unknown',
+    'old off',
+    'web healthy',
+  ]);
+  assert.ok(text.includes(`href="/incidents/${id}"`));
+  assert.ok(text.includes('خاموش بودن سرویس'));
+  assert.ok(text.includes('معلوم نیست باید در حال اجرا باشد یا نه'));
+  // Healthy is only as good as what was looked at, so the page says what that is.
+  assert.match(text, /چه چیزی بررسی می‌شود/);
+  assert.match(text, /دامنه‌ها[^<]*بررسی نمی‌شوند/);
+  assert.doesNotMatch(text, /role="alert"/);
+
+  const { body } = await viewer.json('/v1/status/services');
+  assert.deepEqual(
+    body.services.map(({ state }: { state: string }) => state),
+    ['broken', 'unknown', 'off', 'healthy'],
+  );
+});
+
+test('AT55 AT60 the status page announces a silent collector and calls nothing healthy', async () => {
+  await collector(at('10:45:05'));
+  await watch('web', [1, 1, 1]);
+  assert.deepEqual(rows((await viewer.get('/status')).text), ['web healthy']);
+  now = at('10:48:04');
+  assert.doesNotMatch((await viewer.get('/status')).text, /role="alert"/);
+  now = at('10:48:30');
+  const { text } = await viewer.get('/status');
+  assert.match(text, /role="alert".*collector.*2026-12-01T10:45:05/);
+  assert.deepEqual(rows(text), ['web unknown']);
+});
+
+test('AT55 an empty status page does not claim health', async () => {
+  const { text } = await viewer.get('/status');
+  assert.match(text, /به معنی سالم بودن نیست/);
+  await collector(null);
+  assert.match((await viewer.get('/status')).text, /هنوز چیزی نفرستاده/);
+});
+
+test('AT55 the status needs a session', async () => {
+  const stranger = new Browser();
+  assert.equal((await stranger.get('/status')).status, 303);
+  assert.equal((await fetch(`${url}/v1/status/services`)).status, 401);
+});
+
+test('AT55 the names on the status page are escaped', async () => {
+  await collector(now);
+  // Intake refuses such a name, so it is written past it.
+  await watch('<b>x</b>', [1, 1, 1]);
+  const { text } = await viewer.get('/status');
+  assert.doesNotMatch(text, /<b>x/);
+  assert.match(text, /&lt;b&gt;x/);
 });

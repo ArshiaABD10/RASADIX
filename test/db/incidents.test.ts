@@ -125,7 +125,7 @@ test('AT18 a finding opens one incident with its evidence', async () => {
   });
   assert.deepEqual(
     [finding?.incidentId, finding?.ruleVersion, finding?.checkId],
-    [id, 1, 'DB_CAPACITY'],
+    [id, 2, 'DB_CAPACITY'],
   );
 
   // The snapshot outlives the event it came from.
@@ -546,6 +546,7 @@ test('the app scans by itself unless detection is off', async () => {
         detection,
         model: { mode: 'off', apiKey: '', perDay: 20 },
         notifyUrl: '',
+        telegram: null,
         keep: { events: 7, incidents: 30, audits: 90 },
       },
       () => now,
@@ -625,4 +626,70 @@ test('no closing is suggested after the proxy data stops', async () => {
   // Without any proxy source there is nothing to miss.
   await db.event.deleteMany({ where: { kind: 'proxy' } });
   assert.equal(await incidents.suggestsClosing(id), true);
+});
+
+/** Desired, running and ready instances of one minute. */
+const state = (time: string, counts: [number | null, number, number]) => {
+  const [desired, running, ready] = counts;
+  const data = { desired, running, ready, reason: 'none', app: 'other' };
+  return make('state', time, data);
+};
+const span = (from: number, to: number) =>
+  Array.from({ length: to - from }, (_, index) => `10:${from + index}`);
+
+test('AT56 closing a down service is suggested once it is ready or off on purpose', async () => {
+  for (const [after, suggested] of [
+    [[1, 1, 1], true],
+    [[0, 0, 0], true],
+    // It runs again, but it does not work yet.
+    [[1, 1, 0], false],
+    [[null, 0, 0], false],
+  ] as [[number | null, number, number], boolean][]) {
+    await reset(db);
+    await store(span(40, 45).map((time) => state(time, [1, 0, 0])));
+    await scanAt('10:45');
+    const { id } = await only();
+    await store(span(45, 50).map((time) => state(time, after)));
+    await scanAt('10:47');
+    assert.equal(await incidents.suggestsClosing(id), false);
+    await scanAt('10:50');
+    assert.equal(await incidents.suggestsClosing(id), suggested, `${after}`);
+  }
+});
+
+test('AT56 AT57 a crash loop that comes and goes is announced once', async () => {
+  const loud = new Scanner(db, () => now, false, true);
+  const times = span(10, 50);
+  // Down for three samples, up for one, over and over.
+  await store(
+    times.map((time, index) =>
+      index % 4 === 3
+        ? state(time, [1, 1, 1])
+        : make('state', time, {
+            ...{ desired: 1, running: 0, ready: 0, reason: 'crash_loop' },
+          }),
+    ),
+  );
+  for (const time of times.slice(5)) {
+    now = due(time);
+    await loud.scan();
+  }
+  const { id } = await only();
+  const said = await db.notification.findMany();
+  assert.deepEqual(
+    said.map(({ incidentId, payload }) => [
+      incidentId,
+      Object(payload).severity,
+    ]),
+    [[id, 'critical']],
+  );
+});
+
+test('AT56 a service that was removed gets no hint and no endless outage', async () => {
+  await store(span(42, 45).map((time) => state(time, [1, 0, 0])));
+  await scanAt('10:55');
+  const incident = await only();
+  // The last window with a finding is the last one with data.
+  assert.deepEqual(incident.seenAt, at('10:45'));
+  assert.equal(await incidents.suggestsClosing(incident.id), false);
 });
