@@ -14,6 +14,7 @@ import { Rejections } from '../events/rejections.js';
 import { type Item, startOfDay } from '../explanation/contract.js';
 import type { ModelState } from '../explanation/model.js';
 import type { Prisma, PrismaClient } from '../generated/prisma/client.js';
+import type { Language } from '../language.js';
 import { commandsFor } from '../reports/commands.js';
 import { describe, describeCheck, describeUnknown } from '../reports/report.js';
 import {
@@ -29,8 +30,12 @@ import { changesOf, logCodesOf } from './around.js';
 import { disksOf } from './disks.js';
 import { checkId, Incidents } from './incidents.js';
 import { overview } from './overview.js';
+import { trendsBehind } from './trends.js';
 
 const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+/** Tehran is this far ahead of UTC, all year. */
+const TEHRAN = 210 * MINUTE;
 const PAGE = 25;
 const STATES = ['open', 'acknowledged', 'closed'];
 /**
@@ -114,6 +119,7 @@ function parseQuery(query: Record<string, unknown>) {
 interface Total {
   id: string;
   windows: number;
+  rules: Rule[];
   critical: boolean;
   firstEvidenceAt: Date | null;
   lastEvidenceAt: Date | null;
@@ -125,6 +131,7 @@ const summary = (total: Total | undefined) => ({
   firstEvidenceAt: total?.firstEvidenceAt ?? null,
   lastEvidenceAt: total?.lastEvidenceAt ?? null,
   windows: total?.windows ?? 0,
+  rules: total?.rules ?? [],
 });
 
 /** The latest current finding for each problem, with how often it was seen. */
@@ -216,6 +223,35 @@ export class IncidentReader {
     return overview(this.db, this.clock());
   }
 
+  trends(incident: Parameters<typeof trendsBehind>[1]) {
+    return trendsBehind(this.db, incident);
+  }
+
+  /**
+   * How many incidents opened on each of the last 30 days in Tehran, from the first
+   * one on. Before it there may be no records, and that is not a zero.
+   */
+  async days(query: Record<string, unknown>) {
+    const { where } = parseQuery({ ...query, cursor: '' });
+    const dayOf = (at: Date) => Math.floor((at.getTime() + TEHRAN) / DAY);
+    const today = dayOf(this.clock());
+    const rows = await this.db.incident.findMany({
+      where: {
+        ...where,
+        openedAt: { gte: new Date((today - 29) * DAY - TEHRAN) },
+      },
+      orderBy: { openedAt: 'asc' },
+      select: { openedAt: true },
+    });
+    const opened = Map.groupBy(rows, ({ openedAt }) => dayOf(openedAt));
+    const [first] = opened.keys();
+    if (first === undefined || opened.size < 2) return [];
+    return Array.from({ length: today - first + 1 }, (_, index) => ({
+      at: new Date((first + index) * DAY - TEHRAN),
+      count: opened.get(first + index)?.length ?? 0,
+    }));
+  }
+
   /** The services the list can filter by. */
   async services(): Promise<string[]> {
     const rows = await this.db.incident.groupBy({
@@ -230,13 +266,14 @@ export class IncidentReader {
     const rows = await this.db.$queryRaw<Total[]>`
       WITH total AS (
         SELECT incident_id, count(DISTINCT window_end)::int AS windows,
+          array_agg(DISTINCT rule) AS rules,
           bool_or(severity = 'critical') AS critical,
           min(window_end) AS first, max(window_end) AS last
         FROM finding
         WHERE superseded_at IS NULL AND incident_id = ANY(${ids})
         GROUP BY incident_id
       )
-      SELECT incident_id AS id, windows, critical,
+      SELECT incident_id AS id, windows, rules, critical,
         (SELECT min((e.snapshot_json->>'at')::timestamptz)
           FROM finding f JOIN evidence e ON e.finding_id = f.id
           WHERE f.incident_id = total.incident_id AND f.superseded_at IS NULL
@@ -324,10 +361,10 @@ export class IncidentReader {
   }
 
   /** Reads again when a scan changed the result in between, so the parts agree. */
-  async detail(id: string) {
+  async detail(id: string, language: Language = 'fa') {
     checkId(id);
     for (;;) {
-      const detail = await this.readDetail(id);
+      const detail = await this.readDetail(id, language);
       const { revision } = await this.db.incident.findUniqueOrThrow({
         where: { id },
         select: { revision: true },
@@ -336,7 +373,7 @@ export class IncidentReader {
     }
   }
 
-  private async readDetail(id: string) {
+  private async readDetail(id: string, language: Language) {
     const incident = await this.db.incident.findUnique({
       where: { id },
     });
@@ -368,7 +405,7 @@ export class IncidentReader {
     });
     const object = await this.object(env, service, findings);
     const beside = await this.beside(incident, findings);
-    const explanation = await this.explanation(id, incident.revision);
+    const explanation = await this.explanation(id, incident.revision, language);
     return {
       ...incident,
       ...beside,
@@ -383,12 +420,17 @@ export class IncidentReader {
       report: {
         mode: explanation?.state === 'accepted' ? 'model' : 'rules',
         items: findings.map((finding) => ({
-          ...describe(finding),
-          commands: commandsFor(finding, service, object),
+          ...describe(finding, language),
+          commands: commandsFor(finding, service, object, language),
         })),
         unknown:
           scan && incident.state !== 'closed'
-            ? await this.unknown({ env, service }, scan.watermark, findings)
+            ? await this.unknown(
+                { env, service },
+                scan.watermark,
+                findings,
+                language,
+              )
             : [],
         explanation,
       },
@@ -428,7 +470,11 @@ export class IncidentReader {
   }
 
   /** Kept apart from the facts. Switching the model off hides it at once. */
-  private async explanation(incidentId: string, revision: number) {
+  private async explanation(
+    incidentId: string,
+    revision: number,
+    language: Language,
+  ) {
     if (!this.modelState.name) return null;
     const row = await this.db.explanation.findFirst({
       where: { incidentId },
@@ -446,7 +492,7 @@ export class IncidentReader {
       model,
       items: ((items ?? []) as unknown as Item[]).map(
         ({ rule, check, evidence }) => ({
-          ...describeCheck(rule, check),
+          ...describeCheck(rule, check, language),
           evidence,
         }),
       ),
@@ -592,6 +638,7 @@ export class IncidentReader {
     scope: { env: string; service: string },
     windowEnd: Date,
     findings: { rule: Rule; resource: string }[],
+    language: Language,
   ) {
     const { events } = await readEvents(
       this.db,
@@ -644,6 +691,7 @@ export class IncidentReader {
                 resource,
                 completeness(...question),
                 sources,
+                language,
               ),
             ]
           : [];
